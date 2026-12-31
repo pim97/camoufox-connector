@@ -7,10 +7,12 @@ Manages multiple Camoufox browser instances with round-robin load balancing.
 from __future__ import annotations
 
 import asyncio
+import errno
 import heapq
 import itertools
 import logging
 import re
+import socket
 import sys
 import time
 import uuid
@@ -21,6 +23,40 @@ from .config import Settings
 from .proxy import ProxyPool, mask_proxy_url
 
 logger = logging.getLogger(__name__)
+
+# Lines the launcher prints with this prefix are shown to the user as warnings.
+_NOTICE_PREFIX = "camoufox-connector: "
+_HUMANIZE_NOTICE = (
+    _NOTICE_PREFIX + "humanize is off, because this Camoufox release runs it in the client. "
+    "To use it from Python, call camoucat.humanize.attach() on the connected browser. "
+    "Pass --no-humanize to hide this message."
+)
+
+
+def _port_free(port: int) -> bool:
+    """Whether a server could listen on this local port right now."""
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                if sys.platform != "win32":
+                    # Do not count connections that are only waiting to expire. On
+                    # Windows this option would allow sharing a port in use.
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind((host, port))
+        except OSError as e:
+            if e.errno in (errno.EADDRINUSE, errno.EACCES):
+                return False
+            # Otherwise this address family is not available here.
+    return True
+
+
+async def _wait_port_free(port: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while not _port_free(port):
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
 
 
 @dataclass
@@ -217,24 +253,23 @@ class BrowserPool:
             raise
 
     def _generate_launcher_script(self, port: int, proxy: Optional[str] = None) -> str:
-        """Generate Python script to launch Camoufox server."""
+        """Generate the Python source that serves one browser.
+
+        Camoufox's own ``launch_server`` does the work. How it starts Playwright's
+        Node server (script path, arguments, stdin protocol) is private and changes
+        between releases, so none of it is repeated here.
+        """
         kwargs = self.settings.to_camoufox_kwargs(proxy=proxy)
+        # Without this Playwright picks a random port.
+        kwargs["port"] = port
 
-        # Build kwargs string, only including non-None values. Every value is
-        # emitted via repr() so strings are safely escaped -- a proxy URL (or any
-        # other string) can never break out of its literal and inject code into
-        # the generated launcher source. repr(True)/repr(1)/repr(1.0) are already
-        # valid Python literals, so this is uniform across types.
-        kwargs_items = []
-        for key, value in kwargs.items():
-            if value is not None:
-                kwargs_items.append(f"    {key}={value!r},")
+        # Every value is emitted via repr() so strings are safely escaped: a proxy
+        # URL (or any other string) can never break out of its literal and inject
+        # code into the generated source.
+        items = "\n".join(
+            f"    {key!r}: {value!r}," for key, value in kwargs.items() if value is not None
+        )
 
-        kwargs_str = "\n".join(kwargs_items)
-
-        # Custom launch script that filters None values from config
-        # This works around a bug in camoufox 0.4.11 where proxy=None
-        # gets serialized as null and breaks the Node.js server
         script = f"""
 import sys
 if sys.platform == 'win32':
@@ -242,42 +277,23 @@ if sys.platform == 'win32':
     sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer)
     sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer)
 
-import subprocess
-import base64
-import orjson
-from pathlib import Path
-from playwright._impl._driver import compute_driver_executable
-from camoufox.pkgman import LOCAL_DATA
-from camoufox.utils import launch_options
-from camoufox.server import to_camel_case_dict
+from camoufox.server import launch_server
 
-# Get config from launch_options
-config = launch_options(
-{kwargs_str}
-)
+options = {{
+{items}
+}}
 
-# Filter out None values (workaround for camoufox bug)
-config = {{k: v for k, v in config.items() if v is not None}}
+# Since 0.5.10 humanize runs in the client that drives the page, and
+# launch_server refuses it. Older releases have no such check.
+try:
+    from camoufox.humanize import driven_channels
+except ImportError:
+    driven_channels = None
+if driven_channels is not None and driven_channels(options.get('humanize')):
+    options['humanize'] = False
+    print({_HUMANIZE_NOTICE!r}, file=sys.stderr, flush=True)
 
-# Launch the server (same as camoufox.server.launch_server but with filtered config)
-LAUNCH_SCRIPT = LOCAL_DATA / "launchServer.js"
-_nodejs = compute_driver_executable()[0]
-nodejs = _nodejs[0] if isinstance(_nodejs, tuple) else _nodejs
-
-data = orjson.dumps(to_camel_case_dict(config))
-
-process = subprocess.Popen(
-    [nodejs, str(LAUNCH_SCRIPT)],
-    cwd=Path(nodejs).parent / "package",
-    stdin=subprocess.PIPE,
-    text=True,
-)
-if process.stdin:
-    process.stdin.write(base64.b64encode(data).decode())
-    process.stdin.close()
-
-process.wait()
-raise RuntimeError("Server process terminated unexpectedly")
+launch_server(**options)
 """
         return script.strip()
 
@@ -289,6 +305,9 @@ raise RuntimeError("Server process terminated unexpectedly")
         """Wait for the browser to print its WebSocket endpoint."""
         if instance.process is None:
             return None
+
+        # Kept so a failure is reported with its first lines, which name the cause.
+        stderr_seen: list[str] = []
 
         # Pattern to match WebSocket endpoints
         # Matches various formats:
@@ -308,7 +327,9 @@ raise RuntimeError("Server process terminated unexpectedly")
                 if instance.process.stderr:
                     try:
                         remaining = await instance.process.stderr.read()
-                        error_text = remaining.decode("utf-8", errors="replace")
+                        error_text = "".join(stderr_seen) + remaining.decode(
+                            "utf-8", errors="replace"
+                        )
                         if error_text:
                             logger.error(f"Browser process exited with code {instance.process.returncode}")
                             logger.error(f"Stderr: {error_text}")
@@ -347,9 +368,12 @@ raise RuntimeError("Server process terminated unexpectedly")
                         timeout=0.5,
                     )
                     if line:
-                        text = line.decode("utf-8", errors="replace").strip()
+                        stderr_seen.append(line.decode("utf-8", errors="replace"))
+                        text = stderr_seen[-1].strip()
+                        if text.startswith(_NOTICE_PREFIX):
+                            logger.warning(text[len(_NOTICE_PREFIX):])
                         # Always log in debug mode, or if it contains 'ws://'
-                        if self.settings.debug or 'ws://' in text.lower():
+                        elif self.settings.debug or 'ws://' in text.lower():
                             logger.debug(f"[Browser {instance.index}] stderr: {text}")
 
                         match = ws_pattern.search(text)
@@ -423,13 +447,18 @@ raise RuntimeError("Server process terminated unexpectedly")
             return
 
         try:
-            instance.process.terminate()
-            try:
-                await asyncio.wait_for(instance.process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                logger.warning(f"Force killing browser instance {instance.index}")
-                instance.process.kill()
-                await instance.process.wait()
+            if instance.process.returncode is None:
+                instance.process.terminate()
+                try:
+                    await asyncio.wait_for(instance.process.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.warning(f"Force killing browser instance {instance.index}")
+                    instance.process.kill()
+                    await instance.process.wait()
+            # The process is only the launcher. The server it started closes the
+            # browser first and holds the port until then, and a restart needs it.
+            if not await _wait_port_free(instance.port, timeout=20.0):
+                logger.warning(f"Port {instance.port} is still in use after stopping")
         except Exception as e:
             logger.error(f"Error stopping browser instance {instance.index}: {e}")
 

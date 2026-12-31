@@ -5,7 +5,7 @@ Connect to Camoufox anti-detect browser from any programming language
 via Playwright's remote protocol.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __author__ = "Scrappey"
 
 from .config import Settings

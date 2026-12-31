@@ -1,7 +1,7 @@
 # Camoufox Connector
 
 [![PyPI version](https://badge.fury.io/py/camoufox-connector.svg)](https://pypi.org/project/camoufox-connector/)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **WebSocket bridge for multi-language Playwright access to Camoufox anti-detect browser**
@@ -29,7 +29,7 @@ flowchart TB
             B2["Camoufox 2<br/>WS :9223<br/>Fingerprint B"]
             B3["Camoufox N<br/>WS :922X<br/>Fingerprint N"]
         end
-        note1["Note: WebSocket ports<br/>are dynamically assigned"]
+        note1["Note: WebSocket ports<br/>count up from WS_PORT_START"]
     end
     
     NodeJS -->|"WebSocket"| API
@@ -56,7 +56,7 @@ flowchart TB
 3. **Load Balancer** distributes connections across browser instances
 4. **Browser Pool** maintains multiple Camoufox instances with unique fingerprints
 5. Each client gets a **WebSocket endpoint** to connect directly to a browser
-6. **WebSocket ports** are dynamically assigned by camoufox (use host network mode in Docker for pool mode)
+6. **WebSocket ports** start at `WS_PORT_START` and go up by one per browser
 
 ---
 
@@ -112,6 +112,12 @@ pip install -e .
 
 # Or install from PyPI (when published)
 pip install camoufox-connector
+```
+
+Then download the browser:
+
+```bash
+camoufox fetch
 ```
 
 ### Start the Server
@@ -377,7 +383,7 @@ Options:
   --no-headless          Run browsers in headed mode
   --geoip                Enable GeoIP spoofing (default)
   --no-geoip             Disable GeoIP spoofing
-  --humanize             Enable humanization (default)
+  --humanize             Enable humanization (default; see the note below)
   --no-humanize          Disable humanization
   --block-images         Block image loading
   --proxy URL            Single proxy URL (http://user:pass@host:port)
@@ -433,7 +439,7 @@ docker run -p 8080:8080 -p 9222:9222 \
   -v camoufox-cache:/root/.cache/camoufox \
   camoufox-connector
 
-# Run in pool mode (Linux: use host network for dynamic ports)
+# Run in pool mode (Linux: host network exposes one port per browser)
 docker run --network host \
   -e CAMOUFOX_MODE=pool \
   -e CAMOUFOX_POOL_SIZE=5 \
@@ -442,7 +448,7 @@ docker run --network host \
   camoufox-connector
 ```
 
-> **Note:** Pool mode uses `--network host` because camoufox assigns WebSocket ports dynamically. On Windows/Mac, run natively or use a Linux VM.
+> **Note:** Each browser in pool mode listens on its own port, counting up from `CAMOUFOX_WS_PORT_START`. `--network host` exposes them all.
 
 ### Docker Compose
 
@@ -473,7 +479,7 @@ services:
 
   camoufox-pool:
     build: .
-    # Use host network for dynamic WebSocket port access
+    # Use host network to expose one WebSocket port per browser
     network_mode: host
     environment:
       - CAMOUFOX_MODE=pool
@@ -489,7 +495,7 @@ volumes:
     name: camoufox-browser-cache
 ```
 
-> **Note:** The `camoufox-cache` volume persists browser binaries between container restarts, improving startup time. Pool mode requires `network_mode: host` on Linux to support dynamically assigned WebSocket ports.
+> **Note:** The `camoufox-cache` volume persists browser binaries between container restarts, improving startup time. Pool mode uses `network_mode: host` on Linux to expose one WebSocket port per browser.
 
 
 ## Use Cases
@@ -572,6 +578,12 @@ python -c "from camoufox.sync_api import Camoufox; print('OK')"
 pip install camoufox[geoip]
 python -m playwright install firefox
 ```
+
+The connector needs Camoufox 0.5.9 or newer. After upgrading Camoufox, run `camoufox fetch` again.
+
+### Humanize has no effect
+
+Since Camoufox 0.5.10 (now named Camoucat) humanized input runs in the program that drives the page, not in the browser. The connector then starts the browser without it and logs a warning. From Python you can turn it on after connecting, with `camoucat.humanize.attach()`.
 
 ### GeoIP database error
 

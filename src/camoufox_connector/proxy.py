@@ -12,7 +12,7 @@ selection logic can be unit-tested in isolation.
 from __future__ import annotations
 
 from typing import Optional
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 def mask_proxy_url(url: Optional[str]) -> Optional[str]:
@@ -133,3 +133,17 @@ class ProxyPool:
                 for idx, proxy in sorted(self._assigned.items())
             },
         }
+
+
+def to_playwright_proxy(url: str) -> dict[str, str]:
+    """Split a proxy URL into the server/username/password dict Camoufox takes."""
+    scheme, separator, rest = url.partition("://")
+    credentials, at, host = rest.rpartition("@")
+    if not separator or not at:
+        return {"server": url}
+    username, _, password = credentials.partition(":")
+    return {
+        "server": f"{scheme}://{host}",
+        "username": unquote(username),
+        "password": unquote(password),
+    }
