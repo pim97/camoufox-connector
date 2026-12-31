@@ -19,6 +19,8 @@ from typing import Optional
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .proxy import to_playwright_proxy
+
 logger = logging.getLogger(__name__)
 
 _PROXY_SCHEMES = ("http://", "https://", "socks5://")
@@ -113,7 +115,8 @@ class Settings(BaseSettings):
 
     humanize: bool = Field(
         default=True,
-        description="Enable humanization features",
+        description="Enable humanization features. No effect with Camoufox 0.5.10 and "
+        "later, which run them in the client instead of the browser.",
     )
 
     block_images: bool = Field(
@@ -281,6 +284,6 @@ class Settings(BaseSettings):
         }
 
         if proxy:
-            kwargs["proxy"] = proxy
+            kwargs["proxy"] = to_playwright_proxy(proxy)
 
         return kwargs
